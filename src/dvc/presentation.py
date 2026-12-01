@@ -63,20 +63,20 @@ def _norm_origin(value):
 def _check_fields(value):
     names = []
     for item in str(value).split(","):
-        name = item.strip()
+        name = item.strip().lower()
         if not name:
             continue
-        if not 1 <= len(name) <= 16 or any(ch not in FIELD_CHARS for ch in name.lower()):
+        if not 1 <= len(name) <= 16 or any(ch not in FIELD_CHARS for ch in name):
             raise ValueError("invalid fields")
         names.append(name)
     if not names:
         raise ValueError("invalid fields")
-    return tuple(sorted(names))
+    return tuple(sorted(set(names)))
 
 
 def _check_nonce(value):
     text = str(value).strip().lower()
-    if len(text) < 16 or any(ch not in _HEX for ch in text):
+    if len(text) != NONCE_LEN or any(ch not in _HEX for ch in text):
         raise ValueError("invalid nonce")
     return text
 
@@ -114,7 +114,7 @@ def parse_request(raw):
     ttl = DEFAULT_TTL
     if "ttl" in seen:
         text = seen["ttl"]
-        if text.isascii() and text.isdigit():
+        if text.isascii() and text.isdigit() and 1 <= int(text) <= MAX_TTL:
             ttl = int(text)
         else:
             warnings.append("ttl-invalid")
@@ -159,8 +159,10 @@ def parse_credential(raw):
     stamp = seen["exp"]
     if not (stamp.isascii() and stamp.isdigit()):
         raise ValueError("invalid credential")
+    if seen["format"].lower() not in FORMATS:
+        raise ValueError("invalid credential")
     signature = seen["sig"].strip().lower()
-    if any(ch not in _HEX for ch in signature):
+    if len(signature) != SIG_LEN or any(ch not in _HEX for ch in signature):
         raise ValueError("invalid credential")
     return {
         "issuer": issuer,
@@ -216,8 +218,16 @@ def present(state, credential, request, now):
     issuer = cred["issuer"]
     if issuer not in state["trusted"]:
         return {"state": _copy(state), "codes": ["unknown-issuer"], "disclosed": ()}
-    if cred["expires_at"] <= now:
+    if cred["format"] != req["format"]:
+        return {"state": _copy(state), "codes": ["format-mismatch"], "disclosed": ()}
+    if cred["nonce"] != req["nonce"]:
+        return {"state": _copy(state), "codes": ["nonce-mismatch"], "disclosed": ()}
+    if req["nonce"] in state["used"]:
+        return {"state": _copy(state), "codes": ["replay"], "disclosed": ()}
+    if now > cred["expires_at"]:
         return {"state": _copy(state), "codes": ["credential-expired"], "disclosed": ()}
+    if not set(req["fields"]).issubset(set(cred["fields"])):
+        return {"state": _copy(state), "codes": ["insufficient-disclosure"], "disclosed": ()}
     new = _copy(state)
     new["used"][req["nonce"]] = now + USED_TTL
     new["presentations"][issuer] = new["presentations"].get(issuer, 0) + 1
